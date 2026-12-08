@@ -16,9 +16,9 @@ import { deviceStore } from '#lib/stores/device.svelte.ts';
 import { serverStore } from '#lib/stores/llama-server.svelte.ts';
 import type { SettingsExportType } from '#lib/types/index.ts';
 import {
-	configToParameterRecord,
 	getConfigValue,
 	normalizeFloatingPoint,
+	parseMcpServerSettings,
 	setConfigValue
 } from '#lib/utils/index.ts';
 import { browser } from '$app/env';
@@ -65,15 +65,6 @@ class SettingsStore {
 
 	canSyncParameter(key: string): boolean {
 		return ParameterSyncService.canSyncParameter(key);
-	}
-
-	/**
-	 * Clear all user overrides (for debugging)
-	 */
-	clearAllUserOverrides(): void {
-		this.userOverrides.clear();
-		this.saveConfig();
-		console.log('Cleared all user overrides');
 	}
 
 	/**
@@ -140,36 +131,12 @@ class SettingsStore {
 	}
 
 	/**
-	 * Get the entire configuration object
-	 * @returns The complete configuration object
-	 */
-	getAllConfig(): SettingsConfigType {
-		return { ...this.config };
-	}
-
-	/**
 	 * Get a specific configuration value
 	 * @param key - The configuration key to get
 	 * @returns The configuration value
 	 */
 	getConfig<K extends keyof SettingsConfigType>(key: K): SettingsConfigType[K] {
 		return this.config[key];
-	}
-
-	/**
-	 * Get diff between current settings and server defaults
-	 */
-	getParameterDiff() {
-		const serverDefaults = this.getServerDefaults();
-
-		if (Object.keys(serverDefaults).length === 0) return {};
-
-		const configAsRecord = configToParameterRecord(
-			this.config,
-			ParameterSyncService.getSyncableParameterKeys()
-		);
-
-		return ParameterSyncService.createParameterDiff(configAsRecord, serverDefaults);
 	}
 
 	/**
@@ -208,8 +175,6 @@ class SettingsStore {
 		// Restore user overrides (derived state — may be stale if server defaults differ)
 		this.userOverrides = new Set(data.userOverrides ?? []);
 
-		this.enforceDiscoverCoupling();
-
 		// Persist to localStorage
 		this.saveConfig();
 
@@ -229,7 +194,6 @@ class SettingsStore {
 		try {
 			this.loadConfig();
 			this.migrateLegacyTheme();
-			this.enforceDiscoverCoupling();
 			// Apply the persisted theme from config on initial load
 			setMode(this.config[SETTINGS_KEYS.THEME] as ColorMode);
 			this.isInitialized = true;
@@ -239,21 +203,11 @@ class SettingsStore {
 	}
 
 	/**
-	 * Reset all settings to defaults.
-	 */
-	resetAll() {
-		this.resetConfig();
-
-		this.resetTheme();
-	}
-
-	/**
 	 * Reset configuration to defaults
 	 */
 	resetConfig() {
 		this.config = { ...SETTING_CONFIG_DEFAULT };
 
-		this.enforceDiscoverCoupling();
 		this.saveConfig();
 	}
 
@@ -421,20 +375,6 @@ class SettingsStore {
 	}
 
 	/**
-	 * Discover needs the hub metadata reads, so a checked Discover Models keeps
-	 * the hub setting on; call wherever stored or reset state may disagree.
-	 */
-	private enforceDiscoverCoupling(): void {
-		if (
-			this.config[SETTINGS_KEYS.ENABLE_DISCOVER_MODELS] &&
-			!this.config[SETTINGS_KEYS.USE_HUGGING_FACE_HUB]
-		) {
-			setConfigValue(this.config, SETTINGS_KEYS.USE_HUGGING_FACE_HUB, true);
-			this.saveConfig();
-		}
-	}
-
-	/**
 	 * Values applied by "Reset to Default": admin ui_settings first, then server
 	 * defaults from /props for sampling params, then the factory defaults
 	 */
@@ -515,6 +455,15 @@ class SettingsStore {
 			if (deviceStore.isMobile) {
 				this.config[SETTINGS_KEYS.SEND_ON_ENTER] = false;
 			}
+		}
+
+		// MCP is on by default for someone who already added a server, from before it had
+		// its setting, so their servers keep working
+		if (
+			!(SETTINGS_KEYS.ENABLE_MCP in savedVal) &&
+			parseMcpServerSettings(savedVal[SETTINGS_KEYS.MCP_SERVERS]).length > 0
+		) {
+			this.config[SETTINGS_KEYS.ENABLE_MCP] = true;
 		}
 
 		// Load user overrides
