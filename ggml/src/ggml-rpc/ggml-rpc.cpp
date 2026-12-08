@@ -314,6 +314,29 @@ struct ggml_backend_rpc_buffer_context {
 
 // RPC helper functions
 
+static inline uint64_t rpc_rotl64(uint64_t x, int r) { return (x << r) | (x >> (64 - r)); }
+
+static uint64_t rpc_fast_hash(const uint8_t * p, size_t len) {
+    const uint64_t P1 = 11400714785074694791ULL, P2 = 14029467366897019727ULL;
+    uint64_t a0 = P1 + P2, a1 = P2, a2 = 0, a3 = 0 - P1;
+    size_t i = 0;
+    for (; i + 32 <= len; i += 32) {
+        uint64_t w[4];
+        memcpy(w, p + i, 32);
+        a0 = rpc_rotl64(a0 + w[0] * P2, 31) * P1;
+        a1 = rpc_rotl64(a1 + w[1] * P2, 31) * P1;
+        a2 = rpc_rotl64(a2 + w[2] * P2, 31) * P1;
+        a3 = rpc_rotl64(a3 + w[3] * P2, 31) * P1;
+    }
+    uint64_t h = rpc_rotl64(a0, 1) + rpc_rotl64(a1, 7) + rpc_rotl64(a2, 12) + rpc_rotl64(a3, 18);
+    h ^= (uint64_t) len;
+    for (; i < len; ++i) {
+        h = (h ^ p[i]) * 0x100000001b3ULL;
+    }
+    h ^= h >> 33; h *= P2; h ^= h >> 29; h *= P1; h ^= h >> 32;
+    return h;
+}
+
 // Computes FNV-1a hash of the data
 static uint64_t fnv_hash(const uint8_t * data, size_t len, uint64_t hash = 0xcbf29ce484222325ULL) {
     const uint64_t fnv_prime = 0x100000001b3ULL;
@@ -872,12 +895,34 @@ static void ggml_backend_rpc_buffer_set_tensor(ggml_backend_buffer_t buffer, ggm
     LOG_DBG2("[%s] tensor: %s, offset: %zu, size: %s\n", __func__, rpc_log_format_tensor(tensor).c_str(), offset,
              rpc_log_format_size(size).c_str());
     if (rpc_use_hash_cache(*ctx->dispatcher, tensor, size)) {
+        using clk = std::chrono::steady_clock;
+        auto ms = [](clk::time_point a, clk::time_point b) {
+            return std::chrono::duration<double, std::milli>(b - a).count();
+        };
+        static double hash_ms = 0, rtt_ms = 0;
+        static size_t hash_bytes = 0;
+        static int    n_hashed = 0;
+
         auto request = std::make_shared<rpc_msg_set_tensor_hash_req>();
         request->tensor = rpc_tensor;
         request->offset = offset;
-        request->hash = fnv_hash((const uint8_t*)data, size);
+
+        const auto t0 = clk::now();
+        request->hash = rpc_fast_hash((const uint8_t*)data, size);
+        const auto t1 = clk::now();
+
         rpc_msg_set_tensor_hash_rsp response;
         ctx->dispatcher->send(RPC_CMD_SET_TENSOR_HASH, request, sizeof(*request), nullptr, 0, &response, sizeof(response));
+        const auto t2 = clk::now();
+
+        hash_ms    += ms(t0, t1);
+        rtt_ms     += ms(t1, t2);
+        hash_bytes += size;
+        if (++n_hashed % 20 == 0) {
+            fprintf(stderr, "[client] %d tensors, %.0f MB | hash %.0f ms | round trip %.0f ms\n",
+                    n_hashed, hash_bytes / 1e6, hash_ms, rtt_ms);
+        }
+
         LOG_DBG2("[%s] tensor: %s, hash: 0x%" PRIx64 ", cache: %s\n", __func__, rpc_log_format_tensor(tensor).c_str(),
                  request->hash, response.result ? "hit" : "miss");
         if (response.result) {
@@ -1184,7 +1229,7 @@ static void ggml_backend_rpc_set_tensor_async(ggml_backend_t backend, ggml_tenso
         auto request = std::make_shared<rpc_msg_set_tensor_hash_req>();
         request->tensor = rpc_tensor;
         request->offset = offset;
-        request->hash = fnv_hash((const uint8_t*)data, size);
+        request->hash = rpc_fast_hash((const uint8_t*)data, size);
         rpc_msg_set_tensor_hash_rsp response;
         // TODO: make this async
         ctx->dispatcher->send(RPC_CMD_SET_TENSOR_HASH, request, sizeof(*request), nullptr, 0, &response, sizeof(response));
@@ -1505,6 +1550,7 @@ private:
     std::vector<comm_state> comm_states;
     // SET_TENSOR data is received in chunks through this buffer
     std::vector<uint8_t> set_tensor_buf;
+    std::vector<uint8_t> set_tensor_buf2;
 };
 
 void rpc_server::hello(rpc_msg_hello_rsp & response) {
@@ -1803,7 +1849,7 @@ bool rpc_server::set_tensor(socket_ptr sock, uint64_t input_size) {
         if (!sock->recv_data(data.data(), size)) {
             return false;
         }
-        uint64_t hash = fnv_hash(data.data(), size);
+        uint64_t hash = rpc_fast_hash(data.data(), size);
         char hash_str[17];
         snprintf(hash_str, sizeof(hash_str), "%016" PRIx64, hash);
         // save to cache_dir/hash_str
@@ -1904,18 +1950,74 @@ bool rpc_server::get_cached_file(uint64_t hash, std::vector<uint8_t> & data) {
     if (!fs::exists(cache_file, ec)) {
         return false;
     }
-    std::ifstream ifs(cache_file, std::ios::binary);
-    ifs.seekg(0, std::ios::end);
-    size_t size = ifs.tellg();
-    ifs.seekg(0, std::ios::beg);
-    data.resize(size);
-    ifs.read((char *)data.data(), size);
-    return true;
+    // file_size() instead of ftell(): ftell returns a 32-bit long on Windows
+    const uintmax_t size = fs::file_size(cache_file, ec);
+    if (ec) {
+        return false;
+    }
+#ifdef _WIN32
+    // "S" = sequential-scan hint; _wfopen handles non-ASCII paths
+    FILE * f = _wfopen(cache_file.c_str(), L"rbS");
+#else
+    FILE * f = fopen(cache_file.c_str(), "rb");
+#endif
+    if (!f) {
+        return false;
+    }
+    data.resize((size_t) size);
+    // read in large chunks (the CRT's read call takes a 32-bit length)
+    const size_t chunk = 64u * 1024 * 1024;
+    size_t done = 0;
+    while (done < data.size()) {
+        const size_t want = std::min(chunk, data.size() - done);
+        const size_t got  = fread(data.data() + done, 1, want, f);
+        if (got == 0) {
+            break;
+        }
+        done += got;
+    }
+    fclose(f);
+    return done == data.size();
+}
+
+static FILE * rpc_open_cached_file(const char * cache_dir, uint64_t hash, size_t & size) {
+    if (!cache_dir) {
+        return nullptr;
+    }
+    char hash_str[17];
+    snprintf(hash_str, sizeof(hash_str), "%016" PRIx64, hash);
+    fs::path cache_file = fs::path(cache_dir) / hash_str;
+    std::error_code ec;
+    const uintmax_t fsize = fs::file_size(cache_file, ec);
+    if (ec) {
+        return nullptr;
+    }
+    size = (size_t) fsize;
+#ifdef _WIN32
+    return _wfopen(cache_file.c_str(), L"rbS");
+#else
+    return fopen(cache_file.c_str(), "rb");
+#endif
 }
 
 bool rpc_server::set_tensor_hash(const rpc_msg_set_tensor_hash_req & request, rpc_msg_set_tensor_hash_rsp & response)
 {
+    // at the start of set_tensor_hash (before sync_all_backends)
+    using clk = std::chrono::steady_clock;
+    auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    static clk::time_point last_end;
+    static bool   have_last = false;
+    static double gap_ms = 0, sync_ms = 0, read_ms = 0, set_ms = 0;
+    static size_t bytes = 0;
+    static int    calls = 0;
+    const auto t_start = clk::now();
+    if (have_last) gap_ms += ms(last_end, t_start);
+
+
+    const auto t_s0 = clk::now();
     sync_all_backends();
+    sync_ms += ms(t_s0, clk::now());
+    
     struct ggml_init_params params {
         /*.mem_size   =*/ ggml_tensor_overhead(),
         /*.mem_buffer =*/ NULL,
@@ -1930,19 +2032,16 @@ bool rpc_server::set_tensor_hash(const rpc_msg_set_tensor_hash_req & request, rp
         return false;
     }
 
-    std::vector<uint8_t> cached_file;
-    if (!get_cached_file(request.hash, cached_file)) {
+    size_t size = 0;
+    FILE * f = rpc_open_cached_file(cache_dir, request.hash, size);
+    if (!f) {
         LOG_DBG2("[%s] tensor: %s, offset: %" PRIu64 ", hash: 0x%" PRIx64 ", cache miss\n",
                 __func__, rpc_log_format_tensor(tensor).c_str(), request.offset, request.hash);
         response.result = 0;
         return true;
     }
-    size_t size = cached_file.size();
-    LOG_DBG2("[%s] tensor: %s, buffer: %p, data: %p, offset: %" PRIu64 ", size: %s, hash: 0x%" PRIx64 ", cache hit\n",
-            __func__, rpc_log_format_tensor(tensor).c_str(), (void*)tensor->buffer, tensor->data, request.offset,
-            rpc_log_format_size(size).c_str(), request.hash);
 
-    // sanitize tensor->data
+    // sanitize tensor->data (same check as before, but close the file on failure)
     {
         const size_t p0 = (size_t) ggml_backend_buffer_get_base(tensor->buffer);
         const size_t p1 = p0 + ggml_backend_buffer_get_size(tensor->buffer);
@@ -1950,13 +2049,41 @@ bool rpc_server::set_tensor_hash(const rpc_msg_set_tensor_hash_req & request, rp
         if (request.tensor.data + request.offset < p0
          || request.tensor.data + request.offset >= p1
          || size > (p1 - request.tensor.data - request.offset)) {
-            LOG_ERROR("[%s] tensor data region (data=0x%" PRIx64 ", offset=%" PRIu64 ", size=%zu, hash=0x%" PRIx64 ") out of buffer bounds [0x%zx, 0x%zx)\n",
-                           __func__, request.tensor.data, request.offset, size, request.hash, p0, p1);
+            LOG_ERROR("[%s] tensor data region out of buffer bounds\n", __func__);
+            fclose(f);
+
             return false;
         }
     }
-    ggml_backend_tensor_set(tensor, cached_file.data(), request.offset, size);
-    response.result = 1;
+
+        const size_t chunk_size = 16*1024*1024;
+    const size_t first = std::min(size, chunk_size);
+    if (set_tensor_buf.size()  < first) set_tensor_buf.resize(first);
+    if (set_tensor_buf2.size() < first) set_tensor_buf2.resize(first);
+    uint8_t * bufs[2] = { set_tensor_buf.data(), set_tensor_buf2.data() };
+
+    auto read_chunk = [f](uint8_t * dst, size_t n) { return fread(dst, 1, n, f) == n; };
+
+    size_t done  = 0;
+    size_t n_cur = first;
+    int    cur   = 0;
+    bool   ok    = read_chunk(bufs[0], n_cur);
+    while (ok && done < size) {
+        const size_t n_next = std::min(size - done - n_cur, chunk_size);
+        std::future<bool> next;
+        if (n_next > 0) {
+            next = std::async(std::launch::async, read_chunk, bufs[cur ^ 1], n_next);
+        }
+        ggml_backend_tensor_set(tensor, bufs[cur], request.offset + done, n_cur);
+        done += n_cur;
+        if (n_next > 0) {
+            ok = next.get();
+        }
+        cur ^= 1;
+        n_cur = n_next;
+    }
+    fclose(f);
+    response.result = (ok && done == size) ? 1 : 0;
     return true;
 }
 
