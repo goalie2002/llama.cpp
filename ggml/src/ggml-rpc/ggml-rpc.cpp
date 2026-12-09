@@ -85,6 +85,8 @@ enum rpc_cmd {
     RPC_CMD_SET_TENSOR_RLE,
     RPC_CMD_SNAPSHOT_SAVE,
     RPC_CMD_SNAPSHOT_LOAD,
+    RPC_CMD_SET_TENSOR_BF16,
+    RPC_CMD_GET_TENSOR_BF16,
     RPC_CMD_NONE,
     RPC_CMD_COUNT,
 };
@@ -120,6 +122,8 @@ static const char * rpc_cmd_name(enum rpc_cmd cmd) {
         case RPC_CMD_SET_TENSOR_RLE:    return "SET_TENSOR_RLE";
         case RPC_CMD_SNAPSHOT_SAVE:     return "SNAPSHOT_SAVE";
         case RPC_CMD_SNAPSHOT_LOAD:     return "SNAPSHOT_LOAD";
+        case RPC_CMD_SET_TENSOR_BF16:   return "SET_TENSOR_BF16";
+        case RPC_CMD_GET_TENSOR_BF16:   return "GET_TENSOR_BF16";
         case RPC_CMD_NONE:              return "NONE";
         default:                        return "UNKNOWN";
     }
@@ -151,6 +155,7 @@ enum rpc_dispatcher_flags : uint8_t {
     RPC_DISPATCHER_FLAGS_SEND_TENSOR_HASH = 1 << 0, // client should try SET_TENSOR_HASH before sending tensor data
     RPC_DISPATCHER_FLAGS_SET_TENSOR_RLE   = 1 << 1, // server accepts RPC_CMD_SET_TENSOR_RLE
     RPC_DISPATCHER_FLAGS_SNAPSHOT         = 1 << 2, // server accepts RPC_CMD_SNAPSHOT_SAVE/LOAD
+    RPC_DISPATCHER_FLAGS_WIRE_BF16        = 1 << 3, // server accepts RPC_CMD_SET/GET_TENSOR_BF16
 };
 
 struct rpc_msg_hello_rsp {
@@ -340,6 +345,15 @@ struct rpc_msg_snapshot_load_req {
 
 struct rpc_msg_snapshot_load_rsp {
     uint8_t result;
+};
+
+// BF16 on the wire (opt-in on the client with GGML_RPC_WIRE_BF16=1): F32 activations copied between
+// devices travel as BF16 and are expanded back to F32 on arrival. offset and size are in F32 bytes.
+// | rpc_msg_tensor_bf16_req | bf16 data (size/2 bytes, SET only) |
+struct rpc_msg_tensor_bf16_req {
+    rpc_tensor tensor;
+    uint64_t   offset;
+    uint64_t   size;
 };
 
 struct rpc_msg_graph_compute_req {
@@ -780,6 +794,7 @@ public:
     bool get_send_tensor_hash() const { return flags & RPC_DISPATCHER_FLAGS_SEND_TENSOR_HASH; }
     bool get_set_tensor_rle()   const { return flags & RPC_DISPATCHER_FLAGS_SET_TENSOR_RLE; }
     bool get_snapshot()         const { return flags & RPC_DISPATCHER_FLAGS_SNAPSHOT; }
+    bool get_wire_bf16()        const { return flags & RPC_DISPATCHER_FLAGS_WIRE_BF16; }
 
     ~rpc_dispatcher();
 
@@ -1150,6 +1165,29 @@ static size_t rpc_rle_elem_size(const ggml_tensor * tensor) {
     }
 }
 
+// GGML_RPC_WIRE_BF16=1: send F32 activations as BF16. They are rounded once (8 bits of mantissa instead
+// of 24, same exponent range as F32), which halves the traffic between the devices.
+static bool rpc_wire_bf16_enabled() {
+    static const bool enabled = [] {
+        const char * env = std::getenv("GGML_RPC_WIRE_BF16");
+        const bool on = env != nullptr && env[0] != '\0' && strcmp(env, "0") != 0;
+        if (on) {
+            LOG_INFO("RPC: sending F32 activations as BF16 (GGML_RPC_WIRE_BF16)\n");
+        }
+        return on;
+    }();
+    return enabled;
+}
+
+// only F32 data in compute buffers, i.e. the activations ggml_backend_sched copies between devices;
+// weights, KV cache and recurrent state keep full precision, and so do the model outputs
+static bool rpc_use_wire_bf16(const rpc_dispatcher & dispatcher, const ggml_tensor * tensor, size_t offset, size_t size) {
+    return rpc_wire_bf16_enabled() && dispatcher.get_wire_bf16() &&
+           tensor->type == GGML_TYPE_F32 && size >= RPC_RLE_MIN_SIZE && size % 4 == 0 && offset % 4 == 0 &&
+           tensor->buffer != nullptr && tensor->buffer->usage == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+           strncmp(tensor->name, "result_", 7) != 0;
+}
+
 // queues a write without waiting for it: the data is copied (or compressed) into the request,
 // so the caller may reuse it as soon as this returns. The dispatcher sends commands in order, so
 // later reads and graph computes on this server see the data.
@@ -1169,6 +1207,15 @@ static void rpc_set_tensor_queued(rpc_dispatcher & dispatcher, const ggml_tensor
             dispatcher.send_async(RPC_CMD_SET_TENSOR_RLE, writer.data(), writer.size());
             return;
         }
+    }
+    if (cache_flag == 0 && rpc_use_wire_bf16(dispatcher, tensor, offset, size)) {
+        const size_t n = size / 4;
+        rpc_writer writer(sizeof(rpc_msg_tensor_bf16_req) + n*sizeof(ggml_bf16_t));
+        writer.write(rpc_msg_tensor_bf16_req{ wire, offset, size });
+        writer.buf->resize(sizeof(rpc_msg_tensor_bf16_req) + n*sizeof(ggml_bf16_t));
+        ggml_fp32_to_bf16_row((const float *) data, (ggml_bf16_t *) (writer.buf->data() + sizeof(rpc_msg_tensor_bf16_req)), (int64_t) n);
+        dispatcher.send_async(RPC_CMD_SET_TENSOR_BF16, writer.data(), writer.size());
+        return;
     }
     // | rpc_msg_set_tensor_req | data (size bytes) |
     rpc_writer writer(sizeof(rpc_msg_set_tensor_req) + size);
@@ -1237,6 +1284,13 @@ static void ggml_backend_rpc_buffer_get_tensor(ggml_backend_buffer_t buffer, con
     ggml_backend_rpc_buffer_context * ctx = (ggml_backend_rpc_buffer_context *)buffer->context;
     LOG_DBG2("[%s] tensor: %s, offset: %zu, size: %s\n", __func__, rpc_log_format_tensor(tensor).c_str(), offset,
              rpc_log_format_size(size).c_str());
+    if (rpc_use_wire_bf16(*ctx->dispatcher, tensor, offset, size)) {
+        auto request = std::make_shared<rpc_msg_tensor_bf16_req>(rpc_msg_tensor_bf16_req{ serialize_tensor(tensor), offset, size });
+        std::vector<ggml_bf16_t> packed(size / 4);
+        ctx->dispatcher->send(RPC_CMD_GET_TENSOR_BF16, request, sizeof(*request), nullptr, 0, packed.data(), size / 2);
+        ggml_bf16_to_fp32_row(packed.data(), (float *) data, (int64_t) packed.size());
+        return;
+    }
     auto request = std::make_shared<rpc_msg_get_tensor_req>();
     request->tensor = serialize_tensor(tensor);
     request->offset = offset;
@@ -1780,6 +1834,8 @@ public:
     bool set_tensor_2d(const std::vector<uint8_t> & input);
     bool set_tensor_rle(const std::vector<uint8_t> & input);
     bool snapshot_save(const rpc_msg_snapshot_save_req & request, rpc_msg_snapshot_save_rsp & response);
+    bool set_tensor_bf16(const std::vector<uint8_t> & input);
+    bool get_tensor_bf16(const rpc_msg_tensor_bf16_req & request, std::vector<uint8_t> & response);
     bool snapshot_load(const rpc_msg_snapshot_load_req & request, rpc_msg_snapshot_load_rsp & response);
     bool set_tensor_hash(const rpc_msg_set_tensor_hash_req & request, rpc_msg_set_tensor_hash_rsp & response);
     bool get_tensor(const rpc_msg_get_tensor_req & request, std::vector<uint8_t> & response);
@@ -1873,7 +1929,7 @@ void rpc_server::hello(rpc_msg_hello_rsp & response) {
     response.minor = RPC_PROTO_MINOR_VERSION;
     response.patch = RPC_PROTO_PATCH_VERSION;
     response.flags = (cache_dir ? RPC_DISPATCHER_FLAGS_SEND_TENSOR_HASH : 0) | RPC_DISPATCHER_FLAGS_SET_TENSOR_RLE |
-                     (rpc_snapshot_budget() > 0 ? RPC_DISPATCHER_FLAGS_SNAPSHOT : 0);
+                     (rpc_snapshot_budget() > 0 ? RPC_DISPATCHER_FLAGS_SNAPSHOT : 0) | RPC_DISPATCHER_FLAGS_WIRE_BF16;
     LOG_DBG("[%s] version: %d.%d.%d\n", __func__, response.major, response.minor, response.patch);
 }
 
@@ -2463,6 +2519,61 @@ bool rpc_server::init_tensor(const rpc_msg_init_tensor_req & request) {
         return false;
     }
 
+    return true;
+}
+
+static bool rpc_check_bf16_request(const char * func, const ggml_tensor * tensor, uint64_t offset, uint64_t size) {
+    if (!rpc_check_region(func, tensor, offset, size)) {
+        return false;
+    }
+    if (tensor->type != GGML_TYPE_F32 || size % 4 != 0 || offset % 4 != 0) {
+        LOG_ERROR("[%s] BF16 transfer needs an aligned F32 region\n", func);
+        return false;
+    }
+    return true;
+}
+
+bool rpc_server::set_tensor_bf16(const std::vector<uint8_t> & input) {
+    rpc_reader reader(input);
+    rpc_msg_tensor_bf16_req request;
+    if (!reader.read(request)) {
+        return false;
+    }
+    ggml_tensor * tensor = deserialize_tensor(request_ctx(), &request.tensor);
+    if (!rpc_check_bf16_request(__func__, tensor, request.offset, request.size)) {
+        return false;
+    }
+    const size_t n = request.size / 4;
+    const uint8_t * data;
+    if (!reader.read_bytes(data, n, sizeof(ggml_bf16_t)) || !reader.empty()) {
+        LOG_ERROR("[%s] data size does not match\n", __func__);
+        return false;
+    }
+    // expanded while the previous graph may still be computing; wait for it before writing
+    if (set_tensor_stage.size() < request.size) {
+        set_tensor_stage.resize(request.size);
+    }
+    std::vector<ggml_bf16_t> packed(n);
+    memcpy(packed.data(), data, n*sizeof(ggml_bf16_t));
+    ggml_bf16_to_fp32_row(packed.data(), (float *) set_tensor_stage.data(), (int64_t) n);
+    sync_all_backends();
+    ggml_backend_tensor_set(tensor, set_tensor_stage.data(), request.offset, request.size);
+    return true;
+}
+
+bool rpc_server::get_tensor_bf16(const rpc_msg_tensor_bf16_req & request, std::vector<uint8_t> & response) {
+    sync_all_backends();
+    ggml_tensor * tensor = deserialize_tensor(request_ctx(), &request.tensor);
+    if (!rpc_check_bf16_request(__func__, tensor, request.offset, request.size)) {
+        return false;
+    }
+    const size_t n = request.size / 4;
+    if (set_tensor_stage.size() < request.size) {
+        set_tensor_stage.resize(request.size);
+    }
+    ggml_backend_tensor_get(tensor, set_tensor_stage.data(), request.offset, request.size);
+    response.resize(n*sizeof(ggml_bf16_t));
+    ggml_fp32_to_bf16_row((const float *) set_tensor_stage.data(), (ggml_bf16_t *) response.data(), (int64_t) n);
     return true;
 }
 
@@ -3144,6 +3255,14 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                 case RPC_CMD_SET_TENSOR_HASH:   ok = rpc_serve<RPC_CMD_SET_TENSOR_HASH>  (sock, server, &rpc_server::set_tensor_hash);   break;
                 case RPC_CMD_GET_TENSOR:        ok = rpc_serve<RPC_CMD_GET_TENSOR>       (sock, server, &rpc_server::get_tensor);        break;
                 case RPC_CMD_GET_TENSOR_2D:     ok = rpc_serve<RPC_CMD_GET_TENSOR_2D>    (sock, server, &rpc_server::get_tensor_2d);     break;
+                case RPC_CMD_SET_TENSOR_BF16:   ok = recv_msg(sock, input) && server.set_tensor_bf16(input); break;
+                case RPC_CMD_GET_TENSOR_BF16: {
+                    rpc_msg_tensor_bf16_req request;
+                    std::vector<uint8_t> response;
+                    ok = recv_msg(sock, &request, sizeof(request)) && server.get_tensor_bf16(request, response) &&
+                         send_msg(sock, response.data(), response.size());
+                    break;
+                }
                 case RPC_CMD_COPY_TENSOR:       ok = rpc_serve<RPC_CMD_COPY_TENSOR>      (sock, server, &rpc_server::copy_tensor);       break;
                 case RPC_CMD_GRAPH_RECOMPUTE:   ok = rpc_serve<RPC_CMD_GRAPH_RECOMPUTE>  (sock, server, &rpc_server::graph_recompute);   break;
                 case RPC_CMD_COMM_INIT:         ok = rpc_serve<RPC_CMD_COMM_INIT>        (sock, server, &rpc_server::comm_init);         break;
