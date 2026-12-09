@@ -1122,6 +1122,9 @@ private:
     common_speculative_init_result_ptr spec_init;
 
     common_context_seq_rm_type ctx_tgt_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
+
+    // flags for context checkpoints; with RPC devices, their part of a checkpoint stays on the RPC server
+    llama_state_seq_flags ckpt_flags = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
     common_context_seq_rm_type ctx_dft_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
 
     common_speculative_ptr spec;
@@ -1506,6 +1509,18 @@ private:
         }
 
         slots.clear();
+
+        {
+            // any RPC device (each server added with --rpc registers its own devices)
+            for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+                const char * reg_name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_dev_get(i)));
+                if (strncmp(reg_name, "RPC", 3) == 0) {
+                    ckpt_flags |= LLAMA_STATE_SEQ_FLAGS_REMOTE;
+                    SRV_INF("%s", "context checkpoints keep RPC device data on the RPC servers\n");
+                    break;
+                }
+            }
+        }
 
         ctx_tgt_seq_rm_type = common_context_can_seq_rm(ctx_tgt);
         if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
@@ -2773,8 +2788,8 @@ private:
         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
 
-        cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-        cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        cur.update_tgt(ctx_tgt, slot.id, ckpt_flags);
+        cur.update_dft(ctx_dft, slot.id, ckpt_flags);
         // stash the draft's speculative state with the checkpoint
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
 
@@ -2906,7 +2921,7 @@ private:
         }
         // the slot file does not check the draft context - test-load one draft checkpoint, drop the draft data if it does not fit
         if (ctx_dft != nullptr && !checkpoints.empty() && !checkpoints.back()->data_dft.empty()) {
-            const bool ok = checkpoints.back()->load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            const bool ok = checkpoints.back()->load_dft(ctx_dft, slot.id, ckpt_flags);
             llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
             if (!ok) {
                 SLT_WRN(slot, "draft context checkpoint data in '%s' does not match the draft context - dropped\n", filepath.c_str());
@@ -4257,13 +4272,14 @@ private:
                                     const auto & cur = *reuse.ckpt;
 
                                     // restore the context checkpoint
-                                    if (!cur.load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
-                                        !cur.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
-                                        if (cur.id_task != -1) {
+                                    if (!cur.load_tgt(ctx_tgt, slot.id, ckpt_flags) ||
+                                        !cur.load_dft(ctx_dft, slot.id, ckpt_flags)) {
+                                        if (cur.id_task != -1 && !(ckpt_flags & LLAMA_STATE_SEQ_FLAGS_REMOTE)) {
                                             GGML_ABORT("failed to restore context checkpoint\n");
                                         }
-                                        // restored from a slot file, not guaranteed to load - fall back to full prompt re-processing
-                                        SLT_WRN(slot, "%s", "failed to load context checkpoint restored from a slot file\n");
+                                        // restored from a slot file, or its data was evicted from an RPC server:
+                                        // not guaranteed to load - fall back to full prompt re-processing
+                                        SLT_WRN(slot, "%s", "failed to load context checkpoint, re-processing the prompt\n");
                                         reuse = {};
                                     } else {
                                         // restore the draft's speculative state

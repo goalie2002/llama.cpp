@@ -1,6 +1,7 @@
 #include "llama-context.h"
 
 #include "ggml.h"
+#include "ggml-rpc.h"
 #include "llama-arch.h"
 #include "llama-graph.h"
 #include "llama-impl.h"
@@ -3314,16 +3315,61 @@ llm_graph_cb llama_context::graph_get_cb() const {
 // state save/load
 //
 
+// LLAMA_STATE_SEQ_FLAGS_REMOTE: tensor regions on RPC buffers that are at least this large are kept on the
+// RPC server; each tensor record starts with a tag byte, followed by the data (tag 0) or a reference (tag 1)
+static constexpr size_t  LLAMA_REMOTE_MIN_SIZE = 64*1024;
+static constexpr uint8_t LLAMA_REMOTE_TAG_DATA = 0;
+static constexpr uint8_t LLAMA_REMOTE_TAG_REF  = 1;
+
+struct llama_remote_ref {
+    uint64_t ref[2]; // set by the RPC backend
+    uint64_t size;
+};
+
+struct llama_remote_fns {
+    ggml_backend_rpc_buffer_snapshot_supported_t supported = nullptr;
+    ggml_backend_rpc_buffer_snapshot_save_t      save      = nullptr;
+    ggml_backend_rpc_buffer_snapshot_load_t      load      = nullptr;
+
+    static const llama_remote_fns & get() {
+        static const llama_remote_fns fns = [] {
+            llama_remote_fns res;
+            ggml_backend_reg_t reg = ggml_backend_reg_by_name("RPC");
+            if (reg != nullptr) {
+                res.supported = (ggml_backend_rpc_buffer_snapshot_supported_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_rpc_buffer_snapshot_supported");
+                res.save      = (ggml_backend_rpc_buffer_snapshot_save_t)      ggml_backend_reg_get_proc_address(reg, "ggml_backend_rpc_buffer_snapshot_save");
+                res.load      = (ggml_backend_rpc_buffer_snapshot_load_t)      ggml_backend_reg_get_proc_address(reg, "ggml_backend_rpc_buffer_snapshot_load");
+            }
+            if (!res.supported || !res.save || !res.load) {
+                res = {};
+            }
+            return res;
+        }();
+        return fns;
+    }
+
+    // must give the same answer when sizing and when writing a state
+    static bool use(const ggml_tensor * tensor, size_t size) {
+        const auto & fns = get();
+        return fns.supported && size >= LLAMA_REMOTE_MIN_SIZE && fns.supported(tensor->buffer);
+    }
+};
+
 class llama_io_write_dummy : public llama_io_write_i {
 public:
-    llama_io_write_dummy(bool skip_tensors) : skip_tensors(skip_tensors) {}
+    llama_io_write_dummy(bool skip_tensors, bool remote = false) : skip_tensors(skip_tensors), remote(remote) {}
 
     void write(const void * /* src */, size_t size) override {
         size_written += size;
     }
 
-    void write_tensor(ggml_tensor * /* tensor */, size_t /* offset */, size_t size) override {
+    void write_tensor(ggml_tensor * tensor, size_t /* offset */, size_t size) override {
         if (skip_tensors) {
+            return;
+        }
+
+        if (remote) {
+            size_written += sizeof(uint8_t) + (llama_remote_fns::use(tensor, size) ? sizeof(llama_remote_ref) : size);
             return;
         }
 
@@ -3336,6 +3382,7 @@ public:
 
 private:
     const bool skip_tensors;
+    const bool remote;
 
     size_t size_written = 0;
 };
@@ -3484,6 +3531,54 @@ private:
         size_t offset;
     };
     std::vector<read_info> rinfos;
+};
+
+// LLAMA_STATE_SEQ_FLAGS_REMOTE: like llama_io_write_host, but RPC tensor data is snapshotted on the server
+class llama_io_write_remote : public llama_io_write_host {
+public:
+    using llama_io_write_host::llama_io_write_host;
+
+    void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+        if (!llama_remote_fns::use(tensor, size)) {
+            write(&LLAMA_REMOTE_TAG_DATA, sizeof(LLAMA_REMOTE_TAG_DATA));
+            llama_io_write_host::write_tensor(tensor, offset, size);
+            return;
+        }
+
+        llama_remote_ref rref = {};
+        rref.size = size;
+        if (!llama_remote_fns::get().save(tensor, offset, size, rref.ref)) {
+            throw std::runtime_error("failed to snapshot tensor data on the RPC server");
+        }
+        write(&LLAMA_REMOTE_TAG_REF, sizeof(LLAMA_REMOTE_TAG_REF));
+        write(&rref, sizeof(rref));
+    }
+};
+
+class llama_io_read_remote : public llama_io_read_host {
+public:
+    using llama_io_read_host::llama_io_read_host;
+
+    void read_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+        uint8_t tag;
+        read(&tag, sizeof(tag));
+
+        if (tag == LLAMA_REMOTE_TAG_DATA) {
+            llama_io_read_host::read_tensor(tensor, offset, size);
+            return;
+        }
+        if (tag != LLAMA_REMOTE_TAG_REF) {
+            throw std::runtime_error("invalid remote state record");
+        }
+
+        llama_remote_ref rref;
+        read(&rref, sizeof(rref));
+
+        const auto & fns = llama_remote_fns::get();
+        if (rref.size != size || !fns.supported || !fns.supported(tensor->buffer) || !fns.load(tensor, offset, size, rref.ref)) {
+            throw std::runtime_error("state data is no longer available on the RPC server");
+        }
+    }
 };
 
 class llama_io_write_file : public llama_io_write_i {
@@ -3886,8 +3981,12 @@ size_t llama_context::state_set_data(const uint8_t * src, size_t size) {
 
 static constexpr uint32_t io_magic = 0xaf143cd8;
 
+static bool llama_state_seq_remote(llama_state_seq_flags flags) {
+    return (flags & LLAMA_STATE_SEQ_FLAGS_REMOTE) && !(flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
+}
+
 size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_flags flags) {
-    llama_io_write_dummy io(flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
+    llama_io_write_dummy io(flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE, llama_state_seq_remote(flags));
     try {
         io.write(&io_magic, sizeof(io_magic));
         io.write(&seq_id, sizeof(seq_id));
@@ -3903,6 +4002,8 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
     std::unique_ptr<llama_io_write_i> io;
     if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
         io = std::make_unique<llama_io_write_device>(dst, size, mem_storage[seq_id]);
+    } else if (llama_state_seq_remote(flags)) {
+        io = std::make_unique<llama_io_write_remote>(dst, size);
     } else {
         io = std::make_unique<llama_io_write_host>(dst, size);
     }
@@ -3919,7 +4020,12 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
 }
 
 size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags) {
-    std::unique_ptr<llama_io_read_i> io = std::make_unique<llama_io_read_host>(src, size);
+    std::unique_ptr<llama_io_read_i> io;
+    if (llama_state_seq_remote(flags)) {
+        io = std::make_unique<llama_io_read_remote>(src, size);
+    } else {
+        io = std::make_unique<llama_io_read_host>(src, size);
+    }
 
     try {
         if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {

@@ -935,6 +935,12 @@ extern "C" {
 // Getting the state for a seq_id with this flag invalidates all prior states gotten for that seq_id with this flag.
 #define LLAMA_STATE_SEQ_FLAGS_ON_DEVICE 2
 
+// Tensor data on RPC devices stays on the RPC server, and the state only holds a reference to it.
+// Such a state can only be restored by this process, with this flag, while the server still keeps the data
+// (it evicts the oldest data beyond its memory budget): llama_state_seq_set_data_ext() fails otherwise.
+// Ignored together with LLAMA_STATE_SEQ_FLAGS_ON_DEVICE.
+#define LLAMA_STATE_SEQ_FLAGS_REMOTE 4
+
     typedef uint32_t llama_state_seq_flags;
 
     LLAMA_API size_t llama_state_seq_get_size_ext(

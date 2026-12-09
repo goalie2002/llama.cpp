@@ -33,6 +33,14 @@ GGML_BACKEND_API void ggml_backend_rpc_start_server(
         ggml_backend_dev_t * devices);
 
 GGML_BACKEND_API ggml_backend_reg_t ggml_backend_rpc_reg(void);
+
+// server-side snapshots of tensor regions, obtained with ggml_backend_reg_get_proc_address on the RPC reg
+// under these names: "ggml_backend_rpc_buffer_snapshot_supported", "..._save" and "..._load".
+// A snapshot reference (2 x uint64_t) is only valid for the current connection, and a load fails once
+// the server has evicted the snapshot.
+typedef bool (*ggml_backend_rpc_buffer_snapshot_supported_t)(ggml_backend_buffer_t buffer);
+typedef bool (*ggml_backend_rpc_buffer_snapshot_save_t)(const struct ggml_tensor * tensor, size_t offset, size_t size, uint64_t * ref);
+typedef bool (*ggml_backend_rpc_buffer_snapshot_load_t)(struct ggml_tensor * tensor, size_t offset, size_t size, const uint64_t * ref);
 GGML_BACKEND_API ggml_backend_reg_t ggml_backend_rpc_add_server(const char * endpoint);
 
 #ifdef  __cplusplus

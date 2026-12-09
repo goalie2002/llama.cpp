@@ -25,6 +25,8 @@
 #include <filesystem>
 #include <algorithm>
 #include <atomic>
+#include <list>
+#include <random>
 
 namespace fs = std::filesystem;
 
@@ -80,6 +82,9 @@ enum rpc_cmd {
     RPC_CMD_COMM_ALLREDUCE,
     RPC_CMD_COMM_FREE,
     RPC_CMD_SUPPORTS_OP,
+    RPC_CMD_SET_TENSOR_RLE,
+    RPC_CMD_SNAPSHOT_SAVE,
+    RPC_CMD_SNAPSHOT_LOAD,
     RPC_CMD_NONE,
     RPC_CMD_COUNT,
 };
@@ -112,6 +117,9 @@ static const char * rpc_cmd_name(enum rpc_cmd cmd) {
         case RPC_CMD_COMM_ALLREDUCE:    return "COMM_ALLREDUCE";
         case RPC_CMD_COMM_FREE:         return "COMM_FREE";
         case RPC_CMD_SUPPORTS_OP:       return "SUPPORTS_OP";
+        case RPC_CMD_SET_TENSOR_RLE:    return "SET_TENSOR_RLE";
+        case RPC_CMD_SNAPSHOT_SAVE:     return "SNAPSHOT_SAVE";
+        case RPC_CMD_SNAPSHOT_LOAD:     return "SNAPSHOT_LOAD";
         case RPC_CMD_NONE:              return "NONE";
         default:                        return "UNKNOWN";
     }
@@ -119,6 +127,16 @@ static const char * rpc_cmd_name(enum rpc_cmd cmd) {
 
 // Try RPC_CMD_SET_TENSOR_HASH first when data size is larger than this threshold
 const size_t HASH_THRESHOLD = 10 * 1024 * 1024;
+
+// Writes to non-weight buffers (activations, inputs such as the KQ mask) up to this size are queued
+// instead of waiting for the server: the data is copied into the request and the dispatcher sends it
+// in the background. On the server, writes up to this size are received before waiting for the
+// backends, so the transfer overlaps with the graph that is still computing.
+const size_t RPC_ASYNC_SET_MAX = 64 * 1024 * 1024;
+
+// Writes at least this large are run-length encoded when that shrinks them to 1/8 or less.
+// This mostly hits the KQ mask, which is made of long runs of 0 and -inf and grows with the context.
+const size_t RPC_RLE_MIN_SIZE = 64 * 1024;
 
 // Maximum number of graphs cached per device; client and server must use the same value
 // so that both sides clear their caches at the same point in the message stream
@@ -131,6 +149,8 @@ struct rpc_msg_hello_req {
 // server feature flags in rpc_msg_hello_rsp::flags
 enum rpc_dispatcher_flags : uint8_t {
     RPC_DISPATCHER_FLAGS_SEND_TENSOR_HASH = 1 << 0, // client should try SET_TENSOR_HASH before sending tensor data
+    RPC_DISPATCHER_FLAGS_SET_TENSOR_RLE   = 1 << 1, // server accepts RPC_CMD_SET_TENSOR_RLE
+    RPC_DISPATCHER_FLAGS_SNAPSHOT         = 1 << 2, // server accepts RPC_CMD_SNAPSHOT_SAVE/LOAD
 };
 
 struct rpc_msg_hello_rsp {
@@ -286,6 +306,42 @@ struct rpc_msg_set_tensor_req {
 };
 
 // GRAPH_COMPUTE header, followed by the node ids and the tensors
+// | rpc_msg_set_tensor_rle_req | runs: { uint32 count, elem_size bytes value } ... |
+struct rpc_msg_set_tensor_rle_req {
+    rpc_tensor tensor;
+    uint64_t   offset;
+    uint64_t   size;      // decoded size in bytes
+    uint32_t   elem_size; // 2 or 4
+    uint32_t   pad;
+};
+
+// snapshots: the server copies a tensor region into its own host memory and returns a reference,
+// so that a state checkpoint (e.g. the recurrent state of a hybrid model) does not cross the network.
+// References are only valid on the connection that made them; the server evicts the least recently
+// used snapshots beyond its memory budget (GGML_RPC_SNAPSHOT_MB), and a load of an evicted one fails.
+struct rpc_msg_snapshot_save_req {
+    rpc_tensor tensor;
+    uint64_t   offset;
+    uint64_t   size;
+};
+
+struct rpc_msg_snapshot_save_rsp {
+    uint64_t instance;
+    uint64_t id;
+};
+
+struct rpc_msg_snapshot_load_req {
+    rpc_tensor tensor;
+    uint64_t   offset;
+    uint64_t   size;
+    uint64_t   instance;
+    uint64_t   id;
+};
+
+struct rpc_msg_snapshot_load_rsp {
+    uint8_t result;
+};
+
 struct rpc_msg_graph_compute_req {
     uint32_t device;
     uint64_t uid;
@@ -318,6 +374,8 @@ RPC_MSG_TYPES(RPC_CMD_GRAPH_RECOMPUTE,   rpc_msg_graph_recompute_req,   void);
 RPC_MSG_TYPES(RPC_CMD_COMM_INIT,         rpc_msg_comm_init_req,         rpc_msg_comm_init_rsp);
 RPC_MSG_TYPES(RPC_CMD_COMM_ALLREDUCE,    rpc_msg_comm_allreduce_req,    void);
 RPC_MSG_TYPES(RPC_CMD_COMM_FREE,         rpc_msg_comm_free_req,         void);
+RPC_MSG_TYPES(RPC_CMD_SNAPSHOT_SAVE,     rpc_msg_snapshot_save_req,     rpc_msg_snapshot_save_rsp);
+RPC_MSG_TYPES(RPC_CMD_SNAPSHOT_LOAD,     rpc_msg_snapshot_load_req,     rpc_msg_snapshot_load_rsp);
 
 #undef RPC_MSG_TYPES
 
@@ -720,6 +778,8 @@ public:
     void work();
 
     bool get_send_tensor_hash() const { return flags & RPC_DISPATCHER_FLAGS_SEND_TENSOR_HASH; }
+    bool get_set_tensor_rle()   const { return flags & RPC_DISPATCHER_FLAGS_SET_TENSOR_RLE; }
+    bool get_snapshot()         const { return flags & RPC_DISPATCHER_FLAGS_SNAPSHOT; }
 
     ~rpc_dispatcher();
 
@@ -1033,7 +1093,7 @@ static bool rpc_set_tensor_from_cache(rpc_dispatcher & dispatcher, const ggml_te
         return false;
     }
     // TODO: make this async
-    const rpc_msg_set_tensor_hash_req request = { wire, offset, fnv_hash((const uint8_t *) data, size) };
+    const rpc_msg_set_tensor_hash_req request = { wire, offset, rpc_fast_hash((const uint8_t *) data, size) };
     const auto response = dispatcher.call<RPC_CMD_SET_TENSOR_HASH>(request);
     LOG_DBG2("[%s] tensor: %s, hash: 0x%" PRIx64 ", cache: %s\n", __func__, rpc_log_format_tensor(tensor).c_str(),
              request.hash, response.result ? "hit" : "miss");
@@ -1041,48 +1101,96 @@ static bool rpc_set_tensor_from_cache(rpc_dispatcher & dispatcher, const ggml_te
     return response.result != 0;
 }
 
+// run-length encodes size bytes of T words into out as { uint32 count, T value } pairs
+// gives up (returns false) once the output is larger than 1/8 of the input consumed so far,
+// checked after the first RPC_RLE_MIN_SIZE bytes, so incompressible activations cost little
+template <typename T>
+static bool rpc_rle_encode(const uint8_t * src, size_t size, std::vector<uint8_t> & out) {
+    const size_t n = size / sizeof(T);
+    const size_t check_from = RPC_RLE_MIN_SIZE / sizeof(T);
+    out.clear();
+    out.reserve(4096);
+    size_t i = 0;
+    while (i < n) {
+        T v;
+        memcpy(&v, src + i*sizeof(T), sizeof(T));
+        size_t j = i + 1;
+        while (j < n && j - i < UINT32_MAX) {
+            T w;
+            memcpy(&w, src + j*sizeof(T), sizeof(T));
+            if (w != v) {
+                break;
+            }
+            j++;
+        }
+        const uint32_t count = (uint32_t) (j - i);
+        const size_t pos = out.size();
+        out.resize(pos + sizeof(count) + sizeof(T));
+        memcpy(out.data() + pos, &count, sizeof(count));
+        memcpy(out.data() + pos + sizeof(count), &v, sizeof(T));
+        i = j;
+        if (i >= check_from && out.size() > (i*sizeof(T))/8) {
+            return false;
+        }
+    }
+    return out.size() <= size/8;
+}
+
+static size_t rpc_rle_elem_size(const ggml_tensor * tensor) {
+    switch (tensor->type) {
+        case GGML_TYPE_F16:
+        case GGML_TYPE_BF16:
+        case GGML_TYPE_I16:
+            return 2;
+        case GGML_TYPE_F32:
+        case GGML_TYPE_I32:
+            return 4;
+        default:
+            return 0;
+    }
+}
+
+// queues a write without waiting for it: the data is copied (or compressed) into the request,
+// so the caller may reuse it as soon as this returns. The dispatcher sends commands in order, so
+// later reads and graph computes on this server see the data.
+static void rpc_set_tensor_queued(rpc_dispatcher & dispatcher, const ggml_tensor * tensor, const rpc_tensor & wire,
+                                  uint8_t cache_flag, const void * data, size_t offset, size_t size) {
+    const size_t es = rpc_rle_elem_size(tensor);
+    if (cache_flag == 0 && es != 0 && size >= RPC_RLE_MIN_SIZE && size % es == 0 && dispatcher.get_set_tensor_rle()) {
+        std::vector<uint8_t> enc;
+        const bool ok = es == 2 ? rpc_rle_encode<uint16_t>((const uint8_t *) data, size, enc)
+                                : rpc_rle_encode<uint32_t>((const uint8_t *) data, size, enc);
+        if (ok) {
+            LOG_DBG2("[%s] tensor: %s, rle: %s -> %s\n", __func__, rpc_log_format_tensor(tensor).c_str(),
+                     rpc_log_format_size(size).c_str(), rpc_log_format_size(enc.size()).c_str());
+            rpc_writer writer(sizeof(rpc_msg_set_tensor_rle_req) + enc.size());
+            writer.write(rpc_msg_set_tensor_rle_req{ wire, offset, size, (uint32_t) es, 0 });
+            writer.write_bytes(enc.data(), enc.size());
+            dispatcher.send_async(RPC_CMD_SET_TENSOR_RLE, writer.data(), writer.size());
+            return;
+        }
+    }
+    // | rpc_msg_set_tensor_req | data (size bytes) |
+    rpc_writer writer(sizeof(rpc_msg_set_tensor_req) + size);
+    writer.write(rpc_msg_set_tensor_req{ wire, cache_flag, offset });
+    writer.write_bytes(data, size);
+    dispatcher.send_async(RPC_CMD_SET_TENSOR, writer.data(), writer.size());
+}
+
 static void ggml_backend_rpc_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     ggml_backend_rpc_buffer_context * ctx = (ggml_backend_rpc_buffer_context *)buffer->context;
     const rpc_tensor wire = serialize_tensor(tensor);
     LOG_DBG2("[%s] tensor: %s, offset: %zu, size: %s\n", __func__, rpc_log_format_tensor(tensor).c_str(), offset,
              rpc_log_format_size(size).c_str());
-    if (rpc_use_hash_cache(*ctx->dispatcher, tensor, size)) {
-        using clk = std::chrono::steady_clock;
-        auto ms = [](clk::time_point a, clk::time_point b) {
-            return std::chrono::duration<double, std::milli>(b - a).count();
-        };
-        static double hash_ms = 0, rtt_ms = 0;
-        static size_t hash_bytes = 0;
-        static int    n_hashed = 0;
-
-        auto request = std::make_shared<rpc_msg_set_tensor_hash_req>();
-        request->tensor = rpc_tensor;
-        request->offset = offset;
-
-        const auto t0 = clk::now();
-        request->hash = rpc_fast_hash((const uint8_t*)data, size);
-        const auto t1 = clk::now();
-
-        rpc_msg_set_tensor_hash_rsp response;
-        ctx->dispatcher->send(RPC_CMD_SET_TENSOR_HASH, request, sizeof(*request), nullptr, 0, &response, sizeof(response));
-        const auto t2 = clk::now();
-
-        hash_ms    += ms(t0, t1);
-        rtt_ms     += ms(t1, t2);
-        hash_bytes += size;
-        if (++n_hashed % 20 == 0) {
-            fprintf(stderr, "[client] %d tensors, %.0f MB | hash %.0f ms | round trip %.0f ms\n",
-                    n_hashed, hash_bytes / 1e6, hash_ms, rtt_ms);
-        }
-
-        LOG_DBG2("[%s] tensor: %s, hash: 0x%" PRIx64 ", cache: %s\n", __func__, rpc_log_format_tensor(tensor).c_str(),
-                 request->hash, response.result ? "hit" : "miss");
-        if (response.result) {
-            // the server has the same data, no need to send it
-            return;
-        }
-        // the server has no cache entry for this tensor - ask it to save one
-        cache_flag = 1;
+    uint8_t cache_flag;
+    if (rpc_set_tensor_from_cache(*ctx->dispatcher, tensor, wire, data, offset, size, cache_flag)) {
+        return;
+    }
+    // activations and inputs (e.g. the copies ggml_backend_sched makes between backends) do not wait
+    // for the network; weights and very large writes keep the blocking, zero-copy path
+    if (buffer->usage != GGML_BACKEND_BUFFER_USAGE_WEIGHTS && size <= RPC_ASYNC_SET_MAX) {
+        rpc_set_tensor_queued(*ctx->dispatcher, tensor, wire, cache_flag, data, offset, size);
+        return;
     }
     // | rpc_msg_set_tensor_req | data (size bytes) |
     auto request = std::make_shared<rpc_msg_set_tensor_req>(rpc_msg_set_tensor_req{ wire, cache_flag, offset });
@@ -1320,28 +1428,12 @@ static void ggml_backend_rpc_set_tensor_async(ggml_backend_t backend, ggml_tenso
     const rpc_tensor wire = serialize_tensor(tensor);
     LOG_DBG2("[%s] tensor: %s, offset: %zu, size: %s\n", __func__, rpc_log_format_tensor(tensor).c_str(), offset,
              rpc_log_format_size(size).c_str());
-    if (rpc_use_hash_cache(*ctx->dispatcher, tensor, size)) {
-        auto request = std::make_shared<rpc_msg_set_tensor_hash_req>();
-        request->tensor = rpc_tensor;
-        request->offset = offset;
-        request->hash = rpc_fast_hash((const uint8_t*)data, size);
-        rpc_msg_set_tensor_hash_rsp response;
-        // TODO: make this async
-        ctx->dispatcher->send(RPC_CMD_SET_TENSOR_HASH, request, sizeof(*request), nullptr, 0, &response, sizeof(response));
-        LOG_DBG2("[%s] tensor: %s, hash: 0x%" PRIx64 ", cache: %s\n", __func__, rpc_log_format_tensor(tensor).c_str(),
-                 request->hash, response.result ? "hit" : "miss");
-        if (response.result) {
-            // the server has the same data, no need to send it
-            return;
-        }
-        // the server has no cache entry for this tensor - ask it to save one
-        cache_flag = 1;
+    uint8_t cache_flag;
+    if (rpc_set_tensor_from_cache(*ctx->dispatcher, tensor, wire, data, offset, size, cache_flag)) {
+        return;
     }
     // the caller may reuse data once this returns, so it is copied into the request
-    rpc_writer writer(sizeof(rpc_msg_set_tensor_req) + size);
-    writer.write(rpc_msg_set_tensor_req{ wire, cache_flag, offset });
-    writer.write_bytes(data, size);
-    ctx->dispatcher->send_async(RPC_CMD_SET_TENSOR, writer.data(), writer.size());
+    rpc_set_tensor_queued(*ctx->dispatcher, tensor, wire, cache_flag, data, offset, size);
 }
 
 static void ggml_backend_rpc_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
@@ -1644,6 +1736,19 @@ static bool rpc_check_node(const ggml_tensor * node) {
     return true;
 }
 
+// host memory the server may use for snapshots, per connection; GGML_RPC_SNAPSHOT_MB=0 disables them
+static size_t rpc_snapshot_budget() {
+    static const size_t budget = [] {
+        const char * env = std::getenv("GGML_RPC_SNAPSHOT_MB");
+        size_t mb = 4096;
+        if (env != nullptr) {
+            mb = (size_t) std::strtoull(env, nullptr, 10);
+        }
+        return mb * 1024 * 1024;
+    }();
+    return budget;
+}
+
 class rpc_server {
 public:
     rpc_server(std::vector<ggml_backend_t> all_backends, const char * cache_dir)
@@ -1657,6 +1762,9 @@ public:
         };
         req_ctx.reset(ggml_init(params));
         GGML_ASSERT(req_ctx != nullptr);
+        // references from another connection or an earlier server run must not match
+        std::random_device rd;
+        snapshot_instance = ((uint64_t) rd() << 32) ^ rd() ^ (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count();
     }
     ~rpc_server();
 
@@ -1670,6 +1778,9 @@ public:
     bool memset_tensor(const rpc_msg_memset_tensor_req & request);
     bool set_tensor(socket_ptr sock, uint64_t input_size);
     bool set_tensor_2d(const std::vector<uint8_t> & input);
+    bool set_tensor_rle(const std::vector<uint8_t> & input);
+    bool snapshot_save(const rpc_msg_snapshot_save_req & request, rpc_msg_snapshot_save_rsp & response);
+    bool snapshot_load(const rpc_msg_snapshot_load_req & request, rpc_msg_snapshot_load_rsp & response);
     bool set_tensor_hash(const rpc_msg_set_tensor_hash_req & request, rpc_msg_set_tensor_hash_rsp & response);
     bool get_tensor(const rpc_msg_get_tensor_req & request, std::vector<uint8_t> & response);
     bool get_tensor_2d(const rpc_msg_tensor_2d_req & request, std::vector<uint8_t> & response);
@@ -1741,13 +1852,28 @@ private:
     // SET_TENSOR data is received in chunks through this buffer
     std::vector<uint8_t> set_tensor_buf;
     std::vector<uint8_t> set_tensor_buf2;
+    // small SET_TENSOR / SET_TENSOR_RLE data is staged here before the backends are synchronized
+    std::vector<uint8_t> set_tensor_stage;
+
+    // snapshots kept for this connection, most recently used at the back
+    struct snapshot {
+        uint64_t             id;
+        std::vector<uint8_t> data;
+    };
+    std::list<snapshot> snapshots;
+    std::unordered_map<uint64_t, std::list<snapshot>::iterator> snapshot_index;
+    size_t   snapshot_bytes    = 0;
+    uint64_t snapshot_next_id  = 1;
+    uint64_t snapshot_instance = 0;
+    ggml_context_ptr req_ctx;
 };
 
 void rpc_server::hello(rpc_msg_hello_rsp & response) {
     response.major = RPC_PROTO_MAJOR_VERSION;
     response.minor = RPC_PROTO_MINOR_VERSION;
     response.patch = RPC_PROTO_PATCH_VERSION;
-    response.flags = cache_dir ? RPC_DISPATCHER_FLAGS_SEND_TENSOR_HASH : 0;
+    response.flags = (cache_dir ? RPC_DISPATCHER_FLAGS_SEND_TENSOR_HASH : 0) | RPC_DISPATCHER_FLAGS_SET_TENSOR_RLE |
+                     (rpc_snapshot_budget() > 0 ? RPC_DISPATCHER_FLAGS_SNAPSHOT : 0);
     LOG_DBG("[%s] version: %d.%d.%d\n", __func__, response.major, response.minor, response.patch);
 }
 
@@ -2053,7 +2179,6 @@ ggml_tensor * rpc_server::deserialize_tensor(struct ggml_context * ctx, const rp
 
 
 bool rpc_server::set_tensor(socket_ptr sock, uint64_t input_size) {
-    sync_all_backends();
     // | rpc_msg_set_tensor_req | data (size bytes) |
     rpc_msg_set_tensor_req request;
     if (input_size < sizeof(request) || !sock->recv_data(&request, sizeof(request))) {
@@ -2071,6 +2196,20 @@ bool rpc_server::set_tensor(socket_ptr sock, uint64_t input_size) {
             __func__, rpc_log_format_tensor(tensor).c_str(), (void*)tensor->buffer, tensor->data, offset,
             rpc_log_format_size(size).c_str());
 
+    if (!(cache_dir && cache_flag) && size <= RPC_ASYNC_SET_MAX) {
+        // receive while the previous graph is still computing, then wait for it before writing
+        if (set_tensor_stage.size() < size) {
+            set_tensor_stage.resize(size);
+        }
+        if (!sock->recv_data(set_tensor_stage.data(), size)) {
+            return false;
+        }
+        sync_all_backends();
+        ggml_backend_tensor_set(tensor, set_tensor_stage.data(), offset, size);
+        return true;
+    }
+
+    sync_all_backends();
     if (cache_dir && cache_flag) {
         // the whole data is needed to compute the hash
         std::vector<uint8_t> data(size);
@@ -2102,6 +2241,56 @@ bool rpc_server::set_tensor(socket_ptr sock, uint64_t input_size) {
         ggml_backend_tensor_set(tensor, set_tensor_buf.data(), offset + done, n);
         done += n;
     }
+    return true;
+}
+
+bool rpc_server::set_tensor_rle(const std::vector<uint8_t> & input) {
+    // | rpc_msg_set_tensor_rle_req | runs: { uint32 count, elem_size bytes value } ... |
+    rpc_reader reader(input);
+    rpc_msg_set_tensor_rle_req request;
+    if (!reader.read(request)) {
+        return false;
+    }
+    const size_t es = request.elem_size;
+    if ((es != 2 && es != 4) || request.size % es != 0) {
+        LOG_ERROR("[%s] invalid element size %zu for size %" PRIu64 "\n", __func__, es, request.size);
+        return false;
+    }
+    ggml_tensor * tensor = deserialize_tensor(request_ctx(), &request.tensor);
+    if (!rpc_check_region(__func__, tensor, request.offset, request.size)) {
+        return false;
+    }
+    const size_t size = request.size;
+    if (set_tensor_stage.size() < size) {
+        set_tensor_stage.resize(size);
+    }
+    uint8_t * dst  = set_tensor_stage.data();
+    size_t    done = 0;
+    while (!reader.empty()) {
+        uint32_t count;
+        const uint8_t * value;
+        if (!reader.read(count) || !reader.read_bytes(value, es) || count == 0 || count > (size - done) / es) {
+            LOG_ERROR("[%s] malformed run-length data\n", __func__);
+            return false;
+        }
+        if (es == 2) {
+            uint16_t v; memcpy(&v, value, 2);
+            std::fill_n((uint16_t *) (dst + done), count, v);
+        } else {
+            uint32_t v; memcpy(&v, value, 4);
+            std::fill_n((uint32_t *) (dst + done), count, v);
+        }
+        done += (size_t) count * es;
+    }
+    if (done != size) {
+        LOG_ERROR("[%s] decoded %zu bytes, expected %zu\n", __func__, done, size);
+        return false;
+    }
+    LOG_DBG2("[%s] tensor: %s, offset: %" PRIu64 ", size: %s, encoded: %s\n", __func__, rpc_log_format_tensor(tensor).c_str(),
+            request.offset, rpc_log_format_size(size).c_str(), rpc_log_format_size(input.size()).c_str());
+    // decoded while the previous graph may still be computing; wait for it before writing
+    sync_all_backends();
+    ggml_backend_tensor_set(tensor, dst, request.offset, size);
     return true;
 }
 
@@ -2194,33 +2383,9 @@ static FILE * rpc_open_cached_file(const char * cache_dir, uint64_t hash, size_t
 
 bool rpc_server::set_tensor_hash(const rpc_msg_set_tensor_hash_req & request, rpc_msg_set_tensor_hash_rsp & response)
 {
-    // at the start of set_tensor_hash (before sync_all_backends)
-    using clk = std::chrono::steady_clock;
-    auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
-    static clk::time_point last_end;
-    static bool   have_last = false;
-    static double gap_ms = 0, sync_ms = 0, read_ms = 0, set_ms = 0;
-    static size_t bytes = 0;
-    static int    calls = 0;
-    const auto t_start = clk::now();
-    if (have_last) gap_ms += ms(last_end, t_start);
-
-
-    const auto t_s0 = clk::now();
     sync_all_backends();
-    sync_ms += ms(t_s0, clk::now());
-    
-    struct ggml_init_params params {
-        /*.mem_size   =*/ ggml_tensor_overhead(),
-        /*.mem_buffer =*/ NULL,
-        /*.no_alloc   =*/ true,
-    };
-    ggml_context_ptr ctx_ptr { ggml_init(params) };
-    GGML_ASSERT(ctx_ptr != nullptr);
-    ggml_context * ctx = ctx_ptr.get();
-    ggml_tensor * tensor = deserialize_tensor(ctx, &request.tensor);
-    if (tensor == nullptr || tensor->buffer == nullptr) {
-        LOG_ERROR("[%s] error deserializing tensor\n", __func__);
+    ggml_tensor * tensor = deserialize_tensor(request_ctx(), &request.tensor);
+    if (!rpc_check_region(__func__, tensor, request.offset, 0)) {
         return false;
     }
 
@@ -2233,22 +2398,15 @@ bool rpc_server::set_tensor_hash(const rpc_msg_set_tensor_hash_req & request, rp
         return true;
     }
 
-    // sanitize tensor->data (same check as before, but close the file on failure)
-    {
-        const size_t p0 = (size_t) ggml_backend_buffer_get_base(tensor->buffer);
-        const size_t p1 = p0 + ggml_backend_buffer_get_size(tensor->buffer);
-
-        if (request.tensor.data + request.offset < p0
-         || request.tensor.data + request.offset >= p1
-         || size > (p1 - request.tensor.data - request.offset)) {
-            LOG_ERROR("[%s] tensor data region out of buffer bounds\n", __func__);
-            fclose(f);
-
-            return false;
-        }
+    LOG_DBG2("[%s] tensor: %s, offset: %" PRIu64 ", size: %s, hash: 0x%" PRIx64 ", cache hit\n",
+            __func__, rpc_log_format_tensor(tensor).c_str(), request.offset, rpc_log_format_size(size).c_str(), request.hash);
+    if (!rpc_check_region(__func__, tensor, request.offset, size)) {
+        fclose(f);
+        return false;
     }
 
-        const size_t chunk_size = 16*1024*1024;
+    // stream the file in chunks, reading the next chunk while the current one is uploaded
+    const size_t chunk_size = 16*1024*1024;
     const size_t first = std::min(size, chunk_size);
     if (set_tensor_buf.size()  < first) set_tensor_buf.resize(first);
     if (set_tensor_buf2.size() < first) set_tensor_buf2.resize(first);
@@ -2305,6 +2463,61 @@ bool rpc_server::init_tensor(const rpc_msg_init_tensor_req & request) {
         return false;
     }
 
+    return true;
+}
+
+bool rpc_server::snapshot_save(const rpc_msg_snapshot_save_req & request, rpc_msg_snapshot_save_rsp & response) {
+    sync_all_backends();
+    ggml_tensor * tensor = deserialize_tensor(request_ctx(), &request.tensor);
+    if (!rpc_check_region(__func__, tensor, request.offset, request.size)) {
+        return false;
+    }
+    // a save always succeeds, so that the client can size its checkpoint before making it:
+    // older snapshots are evicted to make room, even all of them for one larger than the budget
+    const size_t budget = rpc_snapshot_budget();
+    while (!snapshots.empty() && snapshot_bytes + request.size > budget) {
+        LOG_DBG("[%s] evicting snapshot %" PRIu64 " (%s)\n", __func__, snapshots.front().id,
+                rpc_log_format_size(snapshots.front().data.size()).c_str());
+        snapshot_bytes -= snapshots.front().data.size();
+        snapshot_index.erase(snapshots.front().id);
+        snapshots.pop_front();
+    }
+    snapshot snap;
+    snap.id = snapshot_next_id++;
+    try {
+        snap.data.resize(request.size);
+    } catch (const std::bad_alloc &) {
+        LOG_ERROR("[%s] failed to allocate %s for a snapshot\n", __func__, rpc_log_format_size(request.size).c_str());
+        return false;
+    }
+    ggml_backend_tensor_get(tensor, snap.data.data(), request.offset, request.size);
+    LOG_DBG2("[%s] tensor: %s, offset: %" PRIu64 ", size: %s -> id %" PRIu64 " (%zu snapshots, %s)\n", __func__,
+             rpc_log_format_tensor(tensor).c_str(), request.offset, rpc_log_format_size(request.size).c_str(), snap.id,
+             snapshots.size() + 1, rpc_log_format_size(snapshot_bytes + request.size).c_str());
+    response.instance = snapshot_instance;
+    response.id       = snap.id;
+    snapshot_bytes   += request.size;
+    snapshots.push_back(std::move(snap));
+    snapshot_index[response.id] = std::prev(snapshots.end());
+    return true;
+}
+
+bool rpc_server::snapshot_load(const rpc_msg_snapshot_load_req & request, rpc_msg_snapshot_load_rsp & response) {
+    response.result = 0;
+    ggml_tensor * tensor = deserialize_tensor(request_ctx(), &request.tensor);
+    if (!rpc_check_region(__func__, tensor, request.offset, request.size)) {
+        return false;
+    }
+    const auto it = request.instance == snapshot_instance ? snapshot_index.find(request.id) : snapshot_index.end();
+    if (it == snapshot_index.end() || it->second->data.size() != request.size) {
+        LOG_DBG("[%s] snapshot %" PRIu64 " not found\n", __func__, request.id);
+        return true;
+    }
+    // most recently used goes to the back
+    snapshots.splice(snapshots.end(), snapshots, it->second);
+    sync_all_backends();
+    ggml_backend_tensor_set(tensor, it->second->data.data(), request.offset, request.size);
+    response.result = 1;
     return true;
 }
 
@@ -2909,6 +3122,7 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                     break;
                 }
                 case RPC_CMD_SET_TENSOR_2D:     ok = recv_msg(sock, input) && server.set_tensor_2d(input); break;
+                case RPC_CMD_SET_TENSOR_RLE:    ok = recv_msg(sock, input) && server.set_tensor_rle(input); break;
                 case RPC_CMD_GRAPH_COMPUTE:     ok = recv_msg(sock, input) && server.graph_compute(input); break;
                 case RPC_CMD_SUPPORTS_OP: {
                     std::vector<uint8_t> response;
@@ -2923,6 +3137,8 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                 case RPC_CMD_BUFFER_GET_BASE:   ok = rpc_serve<RPC_CMD_BUFFER_GET_BASE>  (sock, server, &rpc_server::buffer_get_base);   break;
                 case RPC_CMD_FREE_BUFFER:       ok = rpc_serve<RPC_CMD_FREE_BUFFER>      (sock, server, &rpc_server::free_buffer);       break;
                 case RPC_CMD_BUFFER_CLEAR:      ok = rpc_serve<RPC_CMD_BUFFER_CLEAR>     (sock, server, &rpc_server::buffer_clear);      break;
+                case RPC_CMD_SNAPSHOT_SAVE:     ok = rpc_serve<RPC_CMD_SNAPSHOT_SAVE>    (sock, server, &rpc_server::snapshot_save);     break;
+                case RPC_CMD_SNAPSHOT_LOAD:     ok = rpc_serve<RPC_CMD_SNAPSHOT_LOAD>    (sock, server, &rpc_server::snapshot_load);     break;
                 case RPC_CMD_INIT_TENSOR:       ok = rpc_serve<RPC_CMD_INIT_TENSOR>      (sock, server, &rpc_server::init_tensor);       break;
                 case RPC_CMD_MEMSET_TENSOR:     ok = rpc_serve<RPC_CMD_MEMSET_TENSOR>    (sock, server, &rpc_server::memset_tensor);     break;
                 case RPC_CMD_SET_TENSOR_HASH:   ok = rpc_serve<RPC_CMD_SET_TENSOR_HASH>  (sock, server, &rpc_server::set_tensor_hash);   break;
@@ -3350,7 +3566,52 @@ static bool ggml_backend_rpc_comm_allreduce_tensor(void * comm_ctx_v, ggml_tenso
     return true;
 }
 
+// true if snapshots of tensors in this buffer can be kept on the server
+static bool ggml_backend_rpc_buffer_snapshot_supported(ggml_backend_buffer_t buffer) {
+    if (buffer == nullptr || !ggml_backend_buffer_is_rpc(buffer)) {
+        return false;
+    }
+    ggml_backend_rpc_buffer_context * ctx = (ggml_backend_rpc_buffer_context *) buffer->context;
+    return ctx->dispatcher->get_snapshot();
+}
+
+// copies [offset, offset + size) of tensor into server memory, ref receives { instance, id }
+static bool ggml_backend_rpc_buffer_snapshot_save(const ggml_tensor * tensor, size_t offset, size_t size, uint64_t * ref) {
+    if (!ggml_backend_rpc_buffer_snapshot_supported(tensor->buffer)) {
+        return false;
+    }
+    ggml_backend_rpc_buffer_context * ctx = (ggml_backend_rpc_buffer_context *) tensor->buffer->context;
+    const auto response = ctx->dispatcher->call<RPC_CMD_SNAPSHOT_SAVE>({ serialize_tensor(tensor), offset, size });
+    LOG_DBG2("[%s] tensor: %s, offset: %zu, size: %s -> id %" PRIu64 "\n", __func__, rpc_log_format_tensor(tensor).c_str(),
+             offset, rpc_log_format_size(size).c_str(), response.id);
+    ref[0] = response.instance;
+    ref[1] = response.id;
+    return response.id != 0;
+}
+
+// writes a snapshot made by ggml_backend_rpc_buffer_snapshot_save to [offset, offset + size) of tensor
+// fails if the server no longer has it (other connection, restart or evicted) or the size differs
+static bool ggml_backend_rpc_buffer_snapshot_load(ggml_tensor * tensor, size_t offset, size_t size, const uint64_t * ref) {
+    if (!ggml_backend_rpc_buffer_snapshot_supported(tensor->buffer)) {
+        return false;
+    }
+    ggml_backend_rpc_buffer_context * ctx = (ggml_backend_rpc_buffer_context *) tensor->buffer->context;
+    const auto response = ctx->dispatcher->call<RPC_CMD_SNAPSHOT_LOAD>({ serialize_tensor(tensor), offset, size, ref[0], ref[1] });
+    LOG_DBG2("[%s] tensor: %s, offset: %zu, size: %s, id %" PRIu64 ": %s\n", __func__, rpc_log_format_tensor(tensor).c_str(),
+             offset, rpc_log_format_size(size).c_str(), ref[1], response.result ? "ok" : "missing");
+    return response.result != 0;
+}
+
 static void * ggml_backend_rpc_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+    if (std::strcmp(name, "ggml_backend_rpc_buffer_snapshot_supported") == 0) {
+        return (void *)ggml_backend_rpc_buffer_snapshot_supported;
+    }
+    if (std::strcmp(name, "ggml_backend_rpc_buffer_snapshot_save") == 0) {
+        return (void *)ggml_backend_rpc_buffer_snapshot_save;
+    }
+    if (std::strcmp(name, "ggml_backend_rpc_buffer_snapshot_load") == 0) {
+        return (void *)ggml_backend_rpc_buffer_snapshot_load;
+    }
     if (std::strcmp(name, "ggml_backend_rpc_add_server") == 0) {
         return (void *)ggml_backend_rpc_add_server;
     }
